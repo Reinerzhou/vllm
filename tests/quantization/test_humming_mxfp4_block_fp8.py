@@ -208,12 +208,12 @@ def test_humming_nvfp4_linear_declares_executed_activation(
 
 
 @pytest.mark.skipif(
-    not has_humming() or not current_platform.is_device_capability_family(90),
-    reason="needs humming on Hopper",
+    not has_humming() or not current_platform.is_cuda(), reason="needs Humming and CUDA"
 )
 @pytest.mark.parametrize(
     "activation_key,gemm_type,expected_n",
     [
+        (kMxfp8Dynamic, "auto", 640),
         (kMxfp8Dynamic, "indexed", 640),
         (kMxfp8Dynamic, "grouped", 768),
         (None, "indexed", 768),
@@ -225,8 +225,16 @@ def test_humming_mxfp4_w13_packing(
     """Compact only indexed W13 with block FP8 and preserve W2 and logical widths."""
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.utils import humming as hm
+
+    if not current_platform.is_device_capability(
+        90, torch.accelerator.current_device_index()
+    ):
+        pytest.skip("W13 packing requires Hopper")
 
     monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    monkeypatch.delenv("VLLM_HUMMING_USE_F16_ACCUM", raising=False)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
     num_experts, hidden, inter = 4, 384, 320
     layer = torch.nn.Module()
@@ -236,17 +244,27 @@ def test_humming_mxfp4_w13_packing(
         num_experts=num_experts, hidden_dim=hidden, intermediate_size=inter
     )
 
+    generator = torch.Generator(device="cuda").manual_seed(42)
+
     def packed(n, k, group):
-        return torch.full(
-            (num_experts, n, k // group), 127, dtype=torch.uint8, device="cuda"
+        lo, hi = (0, 256) if group == 2 else (122, 128)
+        return torch.randint(
+            lo,
+            hi,
+            (num_experts, n, k // group),
+            dtype=torch.uint8,
+            device="cuda",
+            generator=generator,
         )
 
+    weight = packed(2 * inter, hidden, 2)
+    scale = packed(2 * inter, hidden, 32)
     mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
         mxfp4.Mxfp4MoeBackend.HUMMING,
         layer,
-        packed(2 * inter, hidden, 2),
+        weight.clone(),
         packed(hidden, inter, 2),
-        packed(2 * inter, hidden, 32),
+        scale.clone(),
         packed(hidden, inter, 32),
         activation_key=activation_key,
     )
@@ -257,6 +275,29 @@ def test_humming_mxfp4_w13_packing(
     assert layer.w13_weight_scale.nbytes == num_experts * expected_n * hidden // 32
     assert (w2.shape_n, w2.pad_shape_n) == (512, 128)
     assert (w2.shape_k, w2.pad_shape_k) == (384, 64)
+
+    if expected_n == 2 * inter:
+        # Use the original channel order and skip all N padding in the reference.
+        _, reference = hm.prepare_and_transform_humming_tensors(
+            tensors={
+                "weight": weight.view(torch.int32),
+                "weight_scale": scale.view(torch.float8_e8m0fnu),
+            },
+            shape_n=2 * inter,
+            shape_k=hidden,
+            num_experts=num_experts,
+            weight_schema=hm.Mxfp4WeightSchema().to_humming_schema(layer.params_dtype),
+            input_schema=layer.input_schemas["w13"],
+            torch_dtype=layer.params_dtype,
+            device=weight.device,
+        )
+        for name, tensor in reference.items():
+            actual = getattr(layer, f"w13_{name}")
+            assert actual.dtype == tensor.dtype and actual.shape == tensor.shape
+            assert torch.equal(
+                actual.reshape(-1).view(torch.uint8),
+                tensor.reshape(-1).view(torch.uint8),
+            ), name
 
 
 def _mxfp6_weight_schema():

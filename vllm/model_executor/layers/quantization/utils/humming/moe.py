@@ -414,6 +414,7 @@ def _prepare_and_transform_sublayer(
     # SM90 indexed MXFP4 with block FP8 supports 128-wide N tiles. Avoid
     # storing an extra tile of weights and scales on every local expert.
     moe = layer.moe_config
+    device = getattr(layer, f"{sublayer_name}_weight").device
     pad_n = 256
     if (
         sublayer_name == "w13"
@@ -422,7 +423,9 @@ def _prepare_and_transform_sublayer(
         and moe.activation.is_gated
         and not (has_bias or moe.is_lora_enabled or moe.moe_parallel_config.use_ep)
         and param_dtype == torch.bfloat16
-        and current_platform.is_device_capability(90)
+        and device.type == "cuda"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90, device.index)
         and not (envs.VLLM_BATCH_INVARIANT or envs.VLLM_HUMMING_USE_F16_ACCUM)
         and weight_schema == Mxfp4WeightSchema().to_humming_schema(param_dtype)
         and input_schema == humming_schema.quant_key_to_input_schema(kFp8Dynamic128Sym)
@@ -441,7 +444,7 @@ def _prepare_and_transform_sublayer(
         has_bias=has_bias,
         num_experts=num_experts,
         torch_dtype=param_dtype,
-        device=getattr(layer, f"{sublayer_name}_weight").device,
+        device=device,
     )
     for name in ("input_scale", "input_scale_2"):
         if name in source_tensors:
