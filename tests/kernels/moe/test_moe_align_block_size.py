@@ -224,12 +224,15 @@ def torch_moe_align_block_size(
 @pytest.mark.parametrize(
     "routes,num_experts,blocks",
     [
+        (1, 2, (16, 32)),
         (1, 384, (8, 16)),
         (48, 384, (8, 16)),
         (64, 128, (16, 8)),
         (65, 128, (8, 16)),
         (72, 384, (16, 8)),
+        (127, 128, (32, 8)),
         (128, 256, (8, 32)),
+        (192, 384, (8, 16)),
         (192, 512, (32, 16)),
     ],
 )
@@ -254,11 +257,13 @@ def test_humming_route_pair_replay(routes, num_experts, blocks):
     mixed = ids % 5
     mixed.flatten()[::7] = -1
     mixed.flatten()[1::7] = num_experts
+    boundaries = torch.where(ids % 2 == 0, 0, num_experts - 1).int()
     for new_ids in (
         ids.clone(),
         mixed,
         torch.full_like(ids, num_experts - 1),
         torch.full_like(ids, -1),
+        boundaries,
     ):
         ids.copy_(new_ids)
         graph.replay()

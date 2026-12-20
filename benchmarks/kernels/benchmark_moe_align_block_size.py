@@ -151,16 +151,16 @@ def benchmark_batched(
 def benchmark_humming_routes():
     """Compare two independent alignments with the indexed Humming fast path."""
     set_random_seed(0)
-    num_experts = 384
-    print("routes pool path median_us")
-    for routes, pool in itertools.product(
-        (48, 64, 65, 72, 128, 186, 192, 193), (8, 384)
-    ):
+    print("experts routes pool path median_us")
+    cases = [(384, n) for n in (6, 48, 64, 65, 72, 128, 186, 192, 193)]
+    cases.extend([(128, 48), (128, 126), (256, 192), (512, 192)])
+    for (num_experts, routes), skewed in itertools.product(cases, (False, True)):
+        pool = 8 if skewed else num_experts
         topk = 6 if routes % 6 == 0 else 1
         ids = get_topk_ids(routes // topk, pool, topk)
         torch.accelerator.synchronize()
 
-        def separate(ids=ids):
+        def separate(ids=ids, num_experts=num_experts):
             return tuple(
                 moe_align_block_size(
                     ids, block, num_experts, ignore_invalid_experts=True
@@ -168,15 +168,15 @@ def benchmark_humming_routes():
                 for block in (8, 16)
             )
 
-        def paired(ids=ids):
+        def paired(ids=ids, num_experts=num_experts):
             return try_align_humming_routes(ids, num_experts, 8, 16)
 
         for name, fn in (("separate", separate), ("paired", paired)):
             if fn() is None:
-                print(routes, pool, "fallback", "-")
+                print(num_experts, routes, pool, "fallback", "-")
                 continue
             ms = triton.testing.do_bench_cudagraph(fn, return_mode="median")
-            print(routes, pool, name, f"{ms * 1000:.3f}")
+            print(num_experts, routes, pool, name, f"{ms * 1000:.3f}")
 
 
 if __name__ == "__main__":

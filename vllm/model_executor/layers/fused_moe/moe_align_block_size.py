@@ -220,16 +220,23 @@ def _align_route_pair_kernel(
 ):
     offsets = tl.arange(0, ROUTE_TILE)
     ids = tl.load(topk_ids + offsets, offsets < num_routes, other=-1)
-    # Reserve a bin after the last expert for invalid routes and tile padding.
+    # Invalid slots sort last. Use a spare bin when available, otherwise
+    # mask them instead of doubling the histogram for power-of-two sizes.
     ids = tl.where((ids >= 0) & (ids < NUM_EXPERTS), ids, NUM_EXPERTS)
-    counts = tl.histogram(ids, EXPERT_TILE)
-    counts = tl.where(tl.arange(0, EXPERT_TILE) < NUM_EXPERTS, counts, 0)
+    if NUM_EXPERTS == EXPERT_TILE:
+        keep = ids < NUM_EXPERTS
+        counts = tl.histogram(tl.where(keep, ids, 0), EXPERT_TILE, mask=keep)
+    else:
+        counts = tl.histogram(ids, EXPERT_TILE)
+        counts = tl.where(tl.arange(0, EXPERT_TILE) < NUM_EXPERTS, counts, 0)
 
-    # Each key retains the original flattened top-k slot as its tie-breaker.
     keys = tl.sort(ids * ROUTE_TILE + offsets)
     experts = keys // ROUTE_TILE
     slots = keys % ROUTE_TILE
     valid = experts < NUM_EXPERTS
+    if NUM_EXPERTS == EXPERT_TILE:
+        # Even masked slots must have safe gather indices.
+        experts = tl.where(valid, experts, 0)
     ranks = offsets - tl.gather(tl.cumsum(counts, 0) - counts, experts, 0)
     _write_route_layout(
         sorted_a,
@@ -305,7 +312,7 @@ def try_align_humming_routes(
         num_routes,
         num_experts,
         triton.next_power_of_2(num_routes),
-        triton.next_power_of_2(num_experts + 1),
+        triton.next_power_of_2(num_experts),
         block_a,
         block_b,
         num_warps=4,
