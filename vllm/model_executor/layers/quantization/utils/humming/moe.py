@@ -428,7 +428,11 @@ def _prepare_and_transform_sublayer(
         and current_platform.is_device_capability(90, device.index)
         and not (envs.VLLM_BATCH_INVARIANT or envs.VLLM_HUMMING_USE_F16_ACCUM)
         and weight_schema == Mxfp4WeightSchema().to_humming_schema(param_dtype)
-        and input_schema == humming_schema.quant_key_to_input_schema(kFp8Dynamic128Sym)
+        # Humming defaults grouped FP8 to dynamic quantization and FP32 scales
+        # on SM90, even when an input override omits both fields.
+        and input_schema.input_quant_mode in (None, "dynamic_group")
+        and humming_schema.input_schema_to_quant_key(input_schema, param_dtype)
+        == kFp8Dynamic128Sym
         and get_humming_moe_gemm_type(moe) == "indexed"
     ):
         pad_n = 128

@@ -211,16 +211,31 @@ def test_humming_nvfp4_linear_declares_executed_activation(
     not has_humming() or not current_platform.is_cuda(), reason="needs Humming and CUDA"
 )
 @pytest.mark.parametrize(
-    "activation_key,gemm_type,expected_n",
+    "activation_key,gemm_type,batch_invariant,input_override,expected_n",
     [
-        (kMxfp8Dynamic, "auto", 640),
-        (kMxfp8Dynamic, "indexed", 640),
-        (kMxfp8Dynamic, "grouped", 768),
-        (None, "indexed", 768),
+        (kFp8Dynamic128Sym, "auto", False, None, 640),
+        (kFp8Dynamic128Sym, "indexed", False, None, 640),
+        (kFp8Dynamic128Sym, "indexed", True, None, 768),
+        (kFp8Dynamic128Sym, "grouped", False, None, 768),
+        (None, "indexed", False, None, 768),
+        pytest.param(
+            None,
+            "indexed",
+            False,
+            '{"dtype":"float8e4m3","group_size":128}',
+            640,
+            id="block-fp8-defaults",
+        ),
     ],
 )
 def test_humming_mxfp4_w13_packing(
-    monkeypatch, default_vllm_config, activation_key, gemm_type, expected_n
+    monkeypatch,
+    default_vllm_config,
+    activation_key,
+    gemm_type,
+    batch_invariant,
+    input_override,
+    expected_n,
 ):
     """Compact only indexed W13 with block FP8 and preserve W2 and logical widths."""
     from tests.kernels.moe.utils import make_dummy_moe_config
@@ -232,9 +247,12 @@ def test_humming_mxfp4_w13_packing(
     ):
         pytest.skip("W13 packing requires Hopper")
 
-    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    if input_override is None:
+        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", input_override)
     monkeypatch.delenv("VLLM_HUMMING_USE_F16_ACCUM", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
     monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
     num_experts, hidden, inter = 4, 384, 320
     layer = torch.nn.Module()
@@ -259,13 +277,19 @@ def test_humming_mxfp4_w13_packing(
 
     weight = packed(2 * inter, hidden, 2)
     scale = packed(2 * inter, hidden, 32)
+    # Each half of the checkpoint has 288 live channels and its own tail.
+    for start in (0, inter):
+        weight[:, start + 288 : start + inter].zero_()
+        scale[:, start + 288 : start + inter].zero_()
+    down_weight = packed(hidden, inter, 2)
+    down_scale = packed(hidden, inter, 32)
     mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
         mxfp4.Mxfp4MoeBackend.HUMMING,
         layer,
         weight.clone(),
-        packed(hidden, inter, 2),
+        down_weight.clone(),
         scale.clone(),
-        packed(hidden, inter, 32),
+        down_scale.clone(),
         activation_key=activation_key,
     )
     w13, w2 = layer.humming_configs["w13"], layer.humming_configs["w2"]
@@ -276,28 +300,34 @@ def test_humming_mxfp4_w13_packing(
     assert (w2.shape_n, w2.pad_shape_n) == (512, 128)
     assert (w2.shape_k, w2.pad_shape_k) == (384, 64)
 
-    if expected_n == 2 * inter:
-        # Use the original channel order and skip all N padding in the reference.
+    # Transform the original channels independently. W2 always uses the
+    # original 256 alignment, including when W13 skips the final N tile.
+    for sublayer, data, scales, alignment in (
+        ("w13", weight, scale, 128 if expected_n == 2 * inter else 256),
+        ("w2", down_weight, down_scale, 256),
+    ):
         _, reference = hm.prepare_and_transform_humming_tensors(
             tensors={
-                "weight": weight.view(torch.int32),
-                "weight_scale": scale.view(torch.float8_e8m0fnu),
+                "weight": data.view(torch.int32),
+                "weight_scale": scales.view(torch.float8_e8m0fnu),
             },
-            shape_n=2 * inter,
-            shape_k=hidden,
+            shape_n=data.size(1),
+            shape_k=data.size(2) * 2,
+            pad_n_to_multiple=alignment,
+            pad_k_to_multiple=128,
             num_experts=num_experts,
             weight_schema=hm.Mxfp4WeightSchema().to_humming_schema(layer.params_dtype),
-            input_schema=layer.input_schemas["w13"],
+            input_schema=layer.input_schemas[sublayer],
             torch_dtype=layer.params_dtype,
             device=weight.device,
         )
         for name, tensor in reference.items():
-            actual = getattr(layer, f"w13_{name}")
+            actual = getattr(layer, f"{sublayer}_{name}")
             assert actual.dtype == tensor.dtype and actual.shape == tensor.shape
             assert torch.equal(
                 actual.reshape(-1).view(torch.uint8),
                 tensor.reshape(-1).view(torch.uint8),
-            ), name
+            ), (sublayer, name)
 
 
 def _mxfp6_weight_schema():
