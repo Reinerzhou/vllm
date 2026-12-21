@@ -305,18 +305,19 @@ def try_align_humming_routes(
         )
 
     first, second = allocate(block_a), allocate(block_b)
-    _align_route_pair_kernel[(1,)](
-        topk_ids,
-        *first,
-        *second,
-        num_routes,
-        num_experts,
-        triton.next_power_of_2(num_routes),
-        triton.next_power_of_2(num_experts),
-        block_a,
-        block_b,
-        num_warps=4,
-    )
+    with torch.accelerator.device_index(topk_ids.get_device()):
+        _align_route_pair_kernel[(1,)](
+            topk_ids,
+            *first,
+            *second,
+            num_routes,
+            num_experts,
+            triton.next_power_of_2(num_routes),
+            triton.next_power_of_2(num_experts),
+            block_a,
+            block_b,
+            num_warps=4,
+        )
     return first, second
 
 

@@ -279,6 +279,25 @@ def test_humming_route_pair_replay(routes, num_experts, blocks):
             )
 
 
+def test_humming_route_pair_non_current_device():
+    """Launch on the IDs' device and restore the caller's device."""
+    if not current_platform.is_cuda() or torch.accelerator.device_count() < 2:
+        pytest.skip("Requires two CUDA devices")
+    current = torch.accelerator.current_device_index()
+    other = (current + 1) % torch.accelerator.device_count()
+    if not current_platform.is_device_capability(90, other):
+        pytest.skip("Requires a non-current SM90 device")
+
+    # One route per expert makes even the order within each block exact.
+    ids = torch.arange(48, device=f"cuda:{other}", dtype=torch.int32).view(-1, 6)
+    layouts = try_align_humming_routes(ids, 384, 8, 16)
+    assert torch.accelerator.current_device_index() == current
+    assert layouts is not None
+    for layout, block in zip(layouts, (8, 16)):
+        expected = moe_align_block_size(ids, block, 384, ignore_invalid_experts=True)
+        torch.testing.assert_close(layout, expected)
+
+
 def test_humming_route_pair_fallback():
     ids = torch.zeros((193, 1), dtype=torch.int32, device="cuda")
     for n in (0, 193):
