@@ -217,6 +217,7 @@ def test_humming_nvfp4_linear_declares_executed_activation(
         (kFp8Dynamic128Sym, "indexed", False, None, 640),
         (kFp8Dynamic128Sym, "indexed", True, None, 768),
         (kFp8Dynamic128Sym, "grouped", False, None, 768),
+        (kFp8DynamicTokenSym, "indexed", False, None, 768),
         (None, "indexed", False, None, 768),
         pytest.param(
             None,
@@ -328,6 +329,55 @@ def test_humming_mxfp4_w13_packing(
                 actual.reshape(-1).view(torch.uint8),
                 tensor.reshape(-1).view(torch.uint8),
             ), (sublayer, name)
+
+
+@pytest.mark.skipif(not has_humming(), reason="humming is not installed")
+def test_humming_mxfp4_w13_tuning():
+    """Preserve cached W13 schedules outside the compact H200 decode range."""
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        tune_humming_indexed_w13,
+    )
+    from vllm.utils.humming import LayerConfig
+
+    def schedule(experts, device, num_sms=132):
+        layer = LayerConfig(
+            sm_version=90,
+            num_experts=experts,
+            shape_n=640,
+            shape_k=5120,
+            a_dtype="float8e4m3",
+            b_dtype="float4e2m1",
+            c_dtype="bfloat16",
+            bs_dtype="float8e8m0",
+            input_scale_group_size=128,
+            weight_scale_group_size=32,
+            weight_scale_2_type="tensor",
+            # Explicit layout avoids a device query during config construction.
+            use_packed_k_layout=False,
+        )
+        return tune_humming_indexed_w13(layer, cached, device, num_sms)
+
+    first = {
+        "block_shape": (8, 128, 128),
+        "num_stages": 4,
+        "num_ctas_per_sm": 2,
+        "use_stream_k": True,
+    }
+    second = {**first, "block_shape": (16, 128, 128)}
+    cached = [[0, 2592, first], [2592, 3968, second]]
+    tuned = schedule(384, "NVIDIA H200")
+    assert tuned == [
+        [0, 191, first],
+        [191, 2592, {**first, "use_stream_k": False}],
+        [2592, 3968, second],
+    ]
+    assert cached == [[0, 2592, first], [2592, 3968, second]]
+    assert first["use_stream_k"]
+    assert schedule(128, "NVIDIA H200") == cached
+    assert schedule(384, "NVIDIA H100") == cached
+    assert schedule(384, "NVIDIA H200", num_sms=32) == cached
+    first["block_shape"] = (8, 256, 128)
+    assert schedule(384, "NVIDIA H200") == cached
 
 
 def _mxfp6_weight_schema():

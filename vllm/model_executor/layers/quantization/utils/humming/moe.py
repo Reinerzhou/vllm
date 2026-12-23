@@ -404,6 +404,7 @@ def _prepare_and_transform_sublayer(
     """Prepare Humming configuration and transform one sublayer's tensors."""
     from vllm.utils.humming import (
         Mxfp4WeightSchema,
+        dtypes,
         prepare_and_transform_humming_tensors,
     )
 
@@ -430,6 +431,7 @@ def _prepare_and_transform_sublayer(
         and weight_schema == Mxfp4WeightSchema().to_humming_schema(param_dtype)
         # Humming defaults grouped FP8 to dynamic quantization and FP32 scales
         # on SM90, even when an input override omits both fields.
+        and input_schema.a_dtype == dtypes.float8e4m3
         and input_schema.input_quant_mode in (None, "dynamic_group")
         and humming_schema.input_schema_to_quant_key(input_schema, param_dtype)
         == kFp8Dynamic128Sym

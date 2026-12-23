@@ -69,7 +69,7 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
-from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.platform_utils import cuda_get_device_properties, num_compute_units
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -136,6 +136,44 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
 
     logger.info_once(f"Using {gemm_type} gemm for humming moe")  # noqa
     return gemm_type
+
+
+def tune_humming_indexed_w13(
+    layer: "HummingLayerConfig", configs: list, device_name: str, num_sms: int
+) -> list:
+    """Avoid Stream-K reduction overhead for compact H200 W13 decode."""
+    if not (
+        configs
+        and "H200" in device_name
+        and num_sms == 132
+        and layer.sm_version == 90
+        and (layer.num_experts, layer.shape_n, layer.shape_k) == (384, 640, 5120)
+        and layer.pad_shape_n == layer.pad_shape_k == 0
+        and layer.a_dtype == _hm.dtypes.float8e4m3
+        and layer.b_dtype == _hm.dtypes.float4e2m1
+        and layer.c_dtype == _hm.dtypes.bfloat16
+        and layer.input_scale_group_size == 128
+        and layer.weight_scale_group_size == 32
+    ):
+        return configs
+
+    lower, upper, tile = configs[0]
+    if not (
+        (lower, upper) == (0, 2592)
+        and tile.get("block_shape") == (8, 128, 128)
+        and tile.get("num_stages") == 4
+        and tile.get("num_ctas_per_sm") == 2
+        and tile.get("use_stream_k")
+    ):
+        return configs
+
+    # Humming caches these lists and dictionaries. Keep its original tile for
+    # fewer than 192 routed rows and copy only the measured interval.
+    return [
+        [0, 191, tile],
+        [191, upper, {**tile, "use_stream_k": False}],
+        *configs[1:],
+    ]
 
 
 def _humming_fp8_weight_schema(
@@ -257,6 +295,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        w13 = self.humming_configs["w13"]
+        if self._indexed_input and w13.shape_n % 256 == 128:
+            name, num_sms = cuda_get_device_properties(
+                self.locks.device, ("name", "multi_processor_count")
+            )
+            self.w13_tuning_config = tune_humming_indexed_w13(
+                w13, self.w13_tuning_config, name, num_sms
+            )
         self.w2_tuning_config = get_heuristics_config(
             layer_config=self.humming_configs["w2"],
             use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
