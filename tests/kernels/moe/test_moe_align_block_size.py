@@ -234,11 +234,22 @@ def torch_moe_align_block_size(
         (128, 256, (8, 32)),
         (192, 384, (8, 16)),
         (192, 512, (32, 16)),
+        (193, 384, (8, 16)),
+        (257, 129, (8, 16)),
+        (384, 384, (8, 16)),
+        (385, 384, (8, 16)),
+        (480, 128, (8, 16)),
+        (768, 384, (8, 16)),
+        (960, 384, (8, 16)),
+        (1024, 128, (8, 16)),
+        (1024, 512, (8, 16)),
     ],
 )
 def test_humming_route_pair_replay(routes, num_experts, blocks):
     """Graph replay must refresh both layouts, including all padding."""
-    topk = 6 if routes % 6 == 0 else 1
+    topk = 3 if num_experts == 128 else 6
+    if routes % topk:
+        topk = 1
     ids = torch.arange(routes, dtype=torch.int32, device="cuda").view(-1, topk)
     warmup = try_align_humming_routes(ids, num_experts, *blocks)
     if not (
@@ -258,13 +269,17 @@ def test_humming_route_pair_replay(routes, num_experts, blocks):
     mixed.flatten()[::7] = -1
     mixed.flatten()[1::7] = num_experts
     boundaries = torch.where(ids % 2 == 0, 0, num_experts - 1).int()
-    for new_ids in (
-        ids.clone(),
+    inputs = [
+        ids % num_experts,
         mixed,
         torch.full_like(ids, num_experts - 1),
         torch.full_like(ids, -1),
         boundaries,
-    ):
+    ]
+    if routes > num_experts:
+        # One route per expert plus a hot expert fills the last usable block.
+        inputs.append(ids.clamp_max(num_experts - 1))
+    for new_ids in inputs:
         ids.copy_(new_ids)
         graph.replay()
         for (rows, experts, length), block in zip(layouts, blocks):
@@ -299,11 +314,14 @@ def test_humming_route_pair_non_current_device():
 
 
 def test_humming_route_pair_fallback():
-    ids = torch.zeros((193, 1), dtype=torch.int32, device="cuda")
-    for n in (0, 193):
+    ids = torch.zeros((1152, 1), dtype=torch.int32, device="cuda")
+    for n in (0, 1025, 1152):
         assert try_align_humming_routes(ids[:n], 384, 8, 16) is None
+    assert try_align_humming_routes(ids[:193], 384, 16, 32) is None
+    assert try_align_humming_routes(ids[:48], 384, 40, 16) is None
     ids = ids[:128]
-    assert try_align_humming_routes(ids, 128, 8, 16) is None
+    assert try_align_humming_routes(ids, 128, 16, 8) is None
+    assert try_align_humming_routes(ids, 127, 8, 16) is None
     assert try_align_humming_routes(ids, 513, 8, 16) is None
     assert try_align_humming_routes(ids, 384, 8, 8) is None
     assert try_align_humming_routes(ids, 384, 8, 64) is None

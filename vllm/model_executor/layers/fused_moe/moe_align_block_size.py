@@ -181,16 +181,20 @@ def _write_route_layout(
     slots,
     ranks,
     valid,
+    NUM_EXPERTS: tl.constexpr,
     ROUTE_TILE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     blocks = tl.cdiv(counts, BLOCK_SIZE)
     starts = tl.cumsum(blocks, 0) - blocks
     first_block = tl.gather(starts, experts, 0)
+    # Only occupied experts can contribute padding. Match the native allocation
+    # even when a verification batch has more routes than experts.
+    capacity = num_routes + tl.minimum(num_routes, NUM_EXPERTS) * (BLOCK_SIZE - 1)
     rows = tl.arange(0, ROUTE_TILE * BLOCK_SIZE)
     block_ids = tl.arange(0, ROUTE_TILE)
-    tl.store(sorted_ids + rows, num_routes, rows < num_routes * BLOCK_SIZE)
-    tl.store(expert_ids + block_ids, -1, block_ids < num_routes)
+    tl.store(sorted_ids + rows, num_routes, rows < capacity)
+    tl.store(expert_ids + block_ids, -1, block_ids < tl.cdiv(capacity, BLOCK_SIZE))
     tl.store(num_padded, tl.sum(blocks, 0) * BLOCK_SIZE)
     # A different warp may have initialized the padding at this position.
     tl.debug_barrier()
@@ -248,6 +252,7 @@ def _align_route_pair_kernel(
         slots,
         ranks,
         valid,
+        NUM_EXPERTS,
         ROUTE_TILE,
         BLOCK_A,
     )
@@ -261,6 +266,7 @@ def _align_route_pair_kernel(
         slots,
         ranks,
         valid,
+        NUM_EXPERTS,
         ROUTE_TILE,
         BLOCK_B,
     )
@@ -279,15 +285,20 @@ def try_align_humming_routes(
 
     Inputs must already use global expert IDs without an expert map.
     Return two layouts with invalid routes excluded, or None for the
-    caller to use the standard alignment path.
+    caller to use the standard alignment path. Only the 8/16 tile pair
+    supports batches with at least as many routes as experts.
     """
     num_routes = topk_ids.numel()
     if not (
-        block_a != block_b
-        and 0 < num_routes <= 192
-        and num_routes < num_experts <= 512
+        0 < num_routes <= 1024
+        and 1 < num_experts <= 512
+        and block_a != block_b
         and block_a in (8, 16, 32)
         and block_b in (8, 16, 32)
+        and (
+            (num_routes <= 192 and num_routes < num_experts)
+            or (num_experts >= 128 and (block_a, block_b) == (8, 16))
+        )
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
         and topk_ids.is_cuda
@@ -296,11 +307,11 @@ def try_align_humming_routes(
     ):
         return None
 
-    # With fewer routes than experts each route needs at most one block.
     def allocate(block_size: int):
+        capacity = num_routes + min(num_routes, num_experts) * (block_size - 1)
         return (
-            topk_ids.new_empty((num_routes * block_size,)),
-            topk_ids.new_empty((num_routes,)),
+            topk_ids.new_empty((capacity,)),
+            topk_ids.new_empty((triton.cdiv(capacity, block_size),)),
             topk_ids.new_empty((1,)),
         )
 

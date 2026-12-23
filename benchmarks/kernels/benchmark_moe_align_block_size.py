@@ -153,10 +153,14 @@ def benchmark_humming_routes():
     set_random_seed(0)
     print("experts routes pool path median_us")
     cases = [(384, n) for n in (6, 48, 64, 65, 72, 128, 186, 192, 193)]
-    cases.extend([(128, 48), (128, 126), (256, 192), (512, 192)])
+    cases.extend((384, n) for n in (256, 384, 385, 768, 864, 960, 1024, 1025, 1152))
+    cases.extend((128, n) for n in (48, 126, 128, 480, 1024))
+    cases.extend([(256, 192), (512, 192)])
     for (num_experts, routes), skewed in itertools.product(cases, (False, True)):
         pool = 8 if skewed else num_experts
-        topk = 6 if routes % 6 == 0 else 1
+        topk = 3 if num_experts == 128 else 6
+        if routes % topk:
+            topk = 1
         ids = get_topk_ids(routes // topk, pool, topk)
         torch.accelerator.synchronize()
 
